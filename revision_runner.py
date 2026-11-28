@@ -1,0 +1,173 @@
+"""Run or merge the two independently resumable experiment shards."""
+import argparse
+import json
+import os
+import traceback
+from pathlib import Path
+from statistics import mean, stdev
+
+from result_store import ResultStore
+from review_plan import SEEDS, make_plan, job_key
+
+
+def numeric_leaves(value, prefix=()):
+    if isinstance(value, dict):
+        for key, member in value.items():
+            yield from numeric_leaves(member, (*prefix, key))
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield "/".join(prefix), value
+
+
+def summarize(jobs):
+    groups = {}
+    for entry in jobs.values():
+        job = entry["job"]
+        group = tuple(job[name] for name in ("reviewer", "kind", "dataset", "model"))
+        for metric, value in numeric_leaves(entry["result"]):
+            if not metric.endswith(("auc", "accuracy", "f1", "tpr@5%fpr", "fpr",
+                                    "success_rate", "ms_per_image", "coverage")):
+                continue
+            groups.setdefault((*group, metric), []).append((job["seed"], value))
+    return {
+        "/".join(group): {
+            "mean": mean(value for _, value in observations),
+            "sample_std": stdev(value for _, value in observations) if len(observations) > 1 else None,
+            "n": len(observations),
+            "seeds": sorted(seed for seed, _ in observations),
+        }
+        for group, observations in sorted(groups.items())
+    }
+
+
+def merge(paths, output):
+    expected = {job_key(job): job for job in make_plan()}
+    merged = {}
+    blocked = {}
+    failures = {}
+    for path in paths:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        for key, entry in data["jobs"].items():
+            if key in merged or entry["job"] != expected.get(key):
+                raise ValueError(f"Duplicate or unexpected job in {path}: {key}")
+            merged[key] = entry
+        for key, entry in data.get("blocked", {}).items():
+            if entry.get("job") != expected.get(key):
+                raise ValueError(f"Unexpected blocked job in {path}: {key}")
+            blocked[key] = entry
+        for key, entry in data.get("failures", {}).items():
+            if entry.get("job") != expected.get(key):
+                raise ValueError(f"Unexpected failed job in {path}: {key}")
+            failures[key] = entry
+    store = ResultStore(output)
+    store.data.update(plan=list(expected.values()), jobs=merged,
+                      blocked={key: value for key, value in blocked.items() if key not in merged},
+                      failures={key: value for key, value in failures.items() if key not in merged},
+                      completed_jobs=len(merged), summary=summarize(merged),
+                      status="complete" if len(merged) == len(expected) else "partial")
+    store.save()
+    print(f"Merged {len(merged)}/{len(expected)} jobs into {output}")
+
+
+def run(options, output):
+    from Utils import get_device, release_memory, set_global_seed
+    from review_studies import InputsMissing, run_job
+
+    jobs = make_plan(options.shard)
+    store = ResultStore(output)
+    if store.data.get("plan") not in (None, jobs):
+        raise ValueError("Output already belongs to a different shard or protocol")
+    store.data.update(plan=jobs, status="running")
+    blocked = store.data.setdefault("blocked", {})
+    failures = store.data.setdefault("failures", {})
+    completed = store.data["jobs"]
+    device = get_device(show_device_info=True)
+    try:
+        for index, job in enumerate(jobs, 1):
+            key = job_key(job)
+            if key in completed:
+                print(f"[{index}/{len(jobs)}] Already complete: {key}")
+                continue
+            print(f"[{index}/{len(jobs)}] {key}", flush=True)
+            store.data["current_job"] = job
+            store.save()
+            try:
+                set_global_seed(job["seed"])
+                result = run_job(job, output.parent / "work", device, options.inputs)
+            except InputsMissing as error:
+                blocked[key] = {"job": job, "reason": str(error)}
+                failures.pop(key, None)
+                print(f"Waiting for inputs: {error}", flush=True)
+            except Exception as error:
+                failures[key] = {"job": job, "error": f"{type(error).__name__}: {error}"}
+                blocked.pop(key, None)
+                traceback.print_exc()
+            else:
+                completed[key] = {"job": job, "result": result}
+                store.data["completed_jobs"] = len(completed)
+                blocked.pop(key, None)
+                failures.pop(key, None)
+            store.save()
+            release_memory()
+    except KeyboardInterrupt:
+        store.data["status"] = "interrupted"
+        raise
+    except Exception:
+        store.data["status"] = "failed"
+        raise
+    else:
+        store.data["status"] = "partial" if blocked or failures else "complete"
+        store.data.pop("current_job", None)
+    finally:
+        store.data["completed_jobs"] = len(completed)
+        store.data["summary"] = summarize(completed)
+        store.save()
+    if failures:
+        print(f"{len(failures)} jobs failed and can be retried. See the log for errors.", flush=True)
+        return 3
+    if blocked:
+        print(f"Finished available jobs. {len(blocked)} jobs need external inputs.", flush=True)
+        return 2
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shard", choices=("all", "tsai", "cic"), default="all")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--inputs", type=Path,
+                        default=Path(os.environ.get("REVIEW_INPUT_DIR", "benchmark_inputs")))
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--plan", action="store_true")
+    actions.add_argument("--export-splits", type=Path, metavar="JSON")
+    actions.add_argument("--merge", nargs=2, metavar=("TSAI_JSON", "CIC_JSON"))
+    options = parser.parse_args()
+    if options.plan:
+        jobs = make_plan(options.shard)
+        for index, job in enumerate(jobs, 1):
+            print(f"{index:3} {job['shard']:4} {job_key(job)}")
+        return 0
+    if options.export_splits:
+        import torch
+        from Loader import sample_indices
+
+        indices = {
+            dataset: {seed: sample_indices(size, seed) for seed in SEEDS}
+            for dataset, size in (("cifar_10", 60000), ("stl_10", 13000), ("tiny_imagenet", 110000))
+        }
+        indices["vizwiz"] = {
+            seed: {"test": torch.randperm(4319, generator=torch.Generator().manual_seed(
+                seed + 10000))[:431].tolist()}
+            for seed in SEEDS
+        }
+        options.export_splits.parent.mkdir(parents=True, exist_ok=True)
+        options.export_splits.write_text(json.dumps(indices, indent=2), encoding="utf-8")
+        return 0
+    if options.merge:
+        merge(options.merge, options.output or Path("outputs/merged/results.json"))
+        return 0
+    output = options.output or Path("outputs") / options.shard / "results.json"
+    return run(options, output)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
