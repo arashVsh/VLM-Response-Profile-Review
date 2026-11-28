@@ -29,7 +29,13 @@ On CIC:
 Run the same tmux command after a stopped session has exited. On a single
 machine, run the entire plan with bash run_server.sh all. To inspect a shard,
 run .venv/bin/python revision_runner.py --plan --shard tsai or substitute
-cic. CUDA index 0 is the default. Completed jobs, fitted MLPs, extracted
+cic. At startup the runner compares the visible GPUs using NVIDIA's reported
+compute utilization and fraction of VRAM in use. It chooses the device with
+the lowest of their combined loads (the larger of those two percentages).
+If utilization is unavailable, it chooses the device with the most free
+VRAM. The selected CUDA index is logged and stays fixed for that process.
+Set CUDA_DEVICE_INDEX only if you need to pin a specific visible device.
+Completed jobs, fitted MLPs, extracted
 features, and image batches are reused on resume. Both machines can continue
 after SSH disconnects. Run tmux attach -t vlm-review to watch. Detach with
 Ctrl+B, then D.

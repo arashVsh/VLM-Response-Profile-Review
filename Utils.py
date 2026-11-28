@@ -1,8 +1,10 @@
+import csv
 import gc
 import os
 import inspect
 import random
 import shutil
+import subprocess
 from pathlib import Path
 import numpy as np
 import torch
@@ -124,11 +126,63 @@ def amp_context(device: torch.device, enabled=True):
     return nullcontext()
 
 
+def _least_busy_cuda_index(gpu_count):
+    """Match NVIDIA telemetry to visible CUDA devices, then rank by load."""
+    try:
+        telemetry = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid,utilization.gpu,memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        telemetry = ""
+
+    by_uuid = {}
+    for row in csv.reader(telemetry.splitlines(), skipinitialspace=True):
+        if len(row) != 4:
+            continue
+        uuid, utilization, used, total = (field.strip() for field in row)
+        try:
+            load = int(utilization)
+            used, total = int(used), int(total)
+        except ValueError:
+            continue
+        if 0 <= load <= 100 and 0 <= used <= total and total > 0:
+            by_uuid[uuid.lower().removeprefix("gpu-")] = load, used, total
+
+    ranked = []
+    for index in range(gpu_count):
+        properties = torch.cuda.get_device_properties(index)
+        uuid = str(getattr(properties, "uuid", "")).lower().removeprefix("gpu-")
+        if uuid in by_uuid:
+            load, used, total = by_uuid[uuid]
+            memory_percent = 100 * used / total
+            ranked.append((max(load, memory_percent), load, memory_percent,
+                           used - total, index, used, total, properties.name))
+
+    if len(ranked) == gpu_count:
+        _, load, _, _, index, used, total, name = min(ranked)
+        print(f"GPU selection: cuda:{index} ({name}), {load}% GPU utilization, "
+              f"{used}/{total} MiB VRAM used", flush=True)
+        return index
+
+    # CUDA reports free memory for the visible devices even if nvidia-smi
+    # cannot report comparable utilization, for example under some MIG setups.
+    free_memory = [(torch.cuda.mem_get_info(index)[0], -index)
+                   for index in range(gpu_count)]
+    free_bytes, negative_index = max(free_memory)
+    index = -negative_index
+    print(f"GPU selection: cuda:{index} has the most free VRAM "
+          f"({free_bytes // (1024**2)} MiB); complete utilization data unavailable",
+          flush=True)
+    return index
+
+
 def get_device(show_device_info=False) -> torch.device:
     if torch.cuda.is_available():
         gpu_count = torch.cuda.device_count()
         configured = os.environ.get("CUDA_DEVICE_INDEX")
-        gpu_index = int(configured) if configured is not None else (1 if gpu_count > 1 else 0)
+        gpu_index = int(configured) if configured else _least_busy_cuda_index(gpu_count)
         if not 0 <= gpu_index < gpu_count:
             raise ValueError(
                 f"CUDA_DEVICE_INDEX={gpu_index} is invalid; detected {gpu_count} GPU(s)"

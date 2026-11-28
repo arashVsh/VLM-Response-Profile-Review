@@ -6,7 +6,6 @@ case "$shard" in
     tsai|cic|all) ;;
     *) printf 'Usage: bash run_server.sh [tsai|cic|all]\n' >&2; exit 64 ;;
 esac
-export CUDA_DEVICE_INDEX="${CUDA_DEVICE_INDEX:-0}"
 export PYTHONUTF8=1
 export REPRODUCTION_DATA_DIR="${REPRODUCTION_DATA_DIR:-$PWD/data}"
 export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
