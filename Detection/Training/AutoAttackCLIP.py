@@ -144,11 +144,18 @@ class AutoAttackCLIP:
             verbose=False,
         )
 
+        # Square updates its saved scores with float32 improvement masks.
+        # Keep its logits in float32 so indexed writes have matching dtypes.
+        self.adversary.square.predict = self._square_logits
+
         if self.cfg.component:
             if self.cfg.component not in self.adversary.attacks_to_run:
                 raise ValueError(f"Unknown standard AutoAttack component: {self.cfg.component}")
             self.adversary.attacks_to_run = [self.cfg.component]
         self._tiny_mode = dataset_name == Datasets.TINY_IMAGENET and self.cfg.tiny_fallback
+
+    def _square_logits(self, pixels):
+        return self.classifier(pixels).float()
 
     def _iterative_attack(self, x, y):
         eps = self.cfg.eps

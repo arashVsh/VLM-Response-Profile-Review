@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from torchvision.transforms import Compose, Normalize
 
+from Detection.Training.AutoAttackCLIP import AutoAttackCLIP, AutoAttackConfig
 from Loader import sample_indices, sample_partitions
 from review_core import Study
 from review_plan import MODERN, QUICKGELU, SIGLIP, SEEDS, job_key, make_plan
@@ -67,6 +68,20 @@ class RevisionTests(unittest.TestCase):
                                   (SIGLIP, "webli")):
             self.assertTrue(open_clip.get_model_config(model), model)
             self.assertTrue(open_clip.get_pretrained_cfg(model, pretrained), (model, pretrained))
+
+    def test_square_keeps_float_scores_with_autocast_encoder(self):
+        benchmark = AutoAttackCLIP(
+            ToyEncoder(), toy_tokens, [str(i) for i in range(10)],
+            torch.device("cpu"), "cifar_10", AutoAttackConfig(component="square"),
+        )
+        images = torch.full((2, 3, 8, 8), 0.5)
+        labels = torch.tensor([1, 2])
+        with patch("Detection.Training.AutoAttackCLIP.amp_context",
+                   side_effect=lambda *_args, **_kwargs: torch.autocast("cpu", dtype=torch.float16)):
+            self.assertEqual(benchmark.classifier(images).dtype, torch.float16)
+            margin, loss = benchmark.adversary.square.margin_and_loss(images, labels)
+        self.assertEqual(margin.dtype, torch.float32)
+        self.assertEqual(loss.dtype, torch.float32)
 
     def test_detector_cache_reuse(self):
         torch.set_num_threads(2)
