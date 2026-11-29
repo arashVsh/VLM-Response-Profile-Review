@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import open_clip
@@ -13,8 +14,9 @@ from torchvision.transforms import Compose, Normalize
 from Detection.Training.AutoAttackCLIP import AutoAttackCLIP, AutoAttackConfig
 from Loader import sample_indices, sample_partitions
 from review_core import Study
-from review_plan import MODERN, QUICKGELU, SIGLIP, SEEDS, job_key, make_plan
-from Utils import CLIP_MEAN, CLIP_STD
+from review_plan import MODERN, MODERN_REVISION, QUICKGELU, SIGLIP, SEEDS, job_key, make_plan
+from revision_runner import archive_legacy_modern_jobs
+from Utils import CLIP_MEAN, CLIP_STD, InsufficientGpuMemory, get_device
 
 
 class ToyEncoder(nn.Module):
@@ -68,6 +70,60 @@ class RevisionTests(unittest.TestCase):
                                   (SIGLIP, "webli")):
             self.assertTrue(open_clip.get_model_config(model), model)
             self.assertTrue(open_clip.get_pretrained_cfg(model, pretrained), (model, pretrained))
+
+    def test_gpu_selection_filters_by_free_vram_before_ranking(self):
+        # A busy H100 has enough room; the idle H100 from the reported failure does not.
+        telemetry = ("GPU-idle, 0, 7370, 95830\n"
+                     "GPU-busy, 97, 30000, 95830\n")
+        properties = [
+            SimpleNamespace(name="busy GPU", uuid="busy"),
+            SimpleNamespace(name="idle GPU", uuid="idle"),
+        ]
+        with (
+            patch.dict("os.environ", {"CUDA_DEVICE_INDEX": ""}),
+            patch("Utils.torch.cuda.is_available", return_value=True),
+            patch("Utils.torch.cuda.device_count", return_value=2),
+            patch("Utils.torch.cuda.get_device_properties", side_effect=properties.__getitem__),
+            patch("Utils.subprocess.run", return_value=SimpleNamespace(stdout=telemetry)),
+            patch("Utils.torch.cuda.set_device") as set_device,
+        ):
+            self.assertEqual(str(get_device(min_free_mib=24 * 1024)), "cuda:0")
+            with self.assertRaises(InsufficientGpuMemory):
+                get_device(min_free_mib=32 * 1024)
+            with patch.dict("os.environ", {"CUDA_DEVICE_INDEX": "1"}):
+                with self.assertRaises(InsufficientGpuMemory):
+                    get_device(min_free_mib=24 * 1024)
+            set_device.assert_called_once_with(torch.device("cuda:0"))
+
+    def test_only_old_meta_clip_results_are_archived(self):
+        meta = {"model": MODERN}
+        jobs = {
+            "old_meta": {"job": meta, "result": {"metrics": {"roc_auc": 0.9}}},
+            "new_meta": {"job": meta, "result": {"model_revision": MODERN_REVISION}},
+            "base": {"job": {"model": "ViT-B-16"}, "result": {"metrics": {"roc_auc": 0.8}}},
+        }
+        archive = {}
+        self.assertEqual(archive_legacy_modern_jobs(jobs, archive), 1)
+        self.assertEqual(set(jobs), {"new_meta", "base"})
+        self.assertEqual(archive["old_meta"]["result"]["metrics"]["roc_auc"], 0.9)
+        self.assertEqual(archive_legacy_modern_jobs(jobs, archive), 0)
+
+    def test_meta_clip_checkpoint_uses_quickgelu_and_separate_cache(self):
+        encoding = ToyEncoder(), None, Compose([Normalize(CLIP_MEAN, CLIP_STD)])
+        tensors = TensorDataset(torch.zeros(1, 3, 8, 8), torch.zeros(1, dtype=torch.long))
+        loader = DataLoader(tensors)
+        job = next(job for job in make_plan() if job["model"] == MODERN)
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("review_core.create_model_and_transforms_cached", return_value=encoding) as load_model,
+            patch("open_clip.tokenizer.HFTokenizer", return_value=toy_tokens),
+            patch("review_core.load_dataset_deterministic",
+                  return_value=(loader, loader, loader, ["class one", "class two"])),
+        ):
+            study = Study(job, Path(root), torch.device("cpu"))
+            load_model.assert_called_once_with(MODERN, pretrained="metaclip2_worldwide",
+                                               force_quick_gelu=True)
+            self.assertEqual(study.root.name, MODERN_REVISION)
 
     def test_square_keeps_float_scores_with_autocast_encoder(self):
         benchmark = AutoAttackCLIP(

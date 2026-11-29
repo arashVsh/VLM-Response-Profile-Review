@@ -26,7 +26,7 @@ from Utils import (
 )
 from benchmark_samples import perturbed_loader
 from geometry_baselines import detection_metrics, select_threshold
-from review_plan import MODERN, QUICKGELU, SIGLIP
+from review_plan import MODERN, MODERN_REVISION, QUICKGELU, SIGLIP
 
 
 FEATURE_GROUPS = {
@@ -71,6 +71,9 @@ class Study:
     def __init__(self, job, output, device):
         self.dataset, self.name, self.seed = (job[k] for k in ("dataset", "model", "seed"))
         self.root = output / self.dataset / self.name / f"seed_{self.seed}"
+        self.model_revision = MODERN_REVISION if self.name == MODERN else None
+        if self.model_revision:
+            self.root /= self.model_revision
         self.root.mkdir(parents=True, exist_ok=True)
         self.device = device
         set_global_seed(self.seed)
@@ -86,7 +89,7 @@ class Study:
             self.pretrained = Models.get_config(self.name)["pretrained"]
             tokenizer_name = self.name
         self.model, _, self.preprocess = create_model_and_transforms_cached(
-            self.name, pretrained=self.pretrained)
+            self.name, pretrained=self.pretrained, force_quick_gelu=self.name == MODERN)
         if self.name == MODERN:
             from open_clip.tokenizer import HFTokenizer
             self.tokenizer = HFTokenizer("facebook/xlm-v-base", context_length=77)
@@ -114,6 +117,7 @@ class Study:
         return {
             "data_fraction": 0.10,
             "pretrained": self.pretrained,
+            "model_revision": self.model_revision,
             "split_indices": {key: list(loader.dataset.indices)
                               for key, loader in self.clean.items()},
         }

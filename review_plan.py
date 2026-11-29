@@ -5,6 +5,7 @@ SEEDS = (44, 43, 42)
 DATASETS = ("cifar_10", "stl_10", "tiny_imagenet")
 MODELS = ("ViT-B-16", "ViT-B-32", "convnext_base_w")
 MODERN = "ViT-H-14-worldwide"
+MODERN_REVISION = "quickgelu"
 SIGLIP = "ViT-B-16-SigLIP2"
 QUICKGELU = "ViT-B-16-quickgelu"
 STAGES = (

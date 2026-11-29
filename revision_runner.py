@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, stdev
 
 from result_store import ResultStore
-from review_plan import SEEDS, make_plan, job_key
+from review_plan import MODERN, MODERN_REVISION, SEEDS, make_plan, job_key
 
 
 def numeric_leaves(value, prefix=()):
@@ -39,13 +39,27 @@ def summarize(jobs):
     }
 
 
+def archive_legacy_modern_jobs(jobs, archive):
+    outdated = [key for key, entry in jobs.items()
+                if entry["job"]["model"] == MODERN
+                and entry["result"].get("model_revision") != MODERN_REVISION]
+    for key in outdated:
+        archive[key] = {
+            **jobs.pop(key),
+            "reason": "Pretrained Meta CLIP 2 checkpoint expects QuickGELU",
+        }
+    return len(outdated)
+
+
 def merge(paths, output):
     expected = {job_key(job): job for job in make_plan()}
     merged = {}
     blocked = {}
     failures = {}
+    archive = {}
     for path in paths:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        archive.update(data.get("superseded_jobs", {}))
         for key, entry in data["jobs"].items():
             if key in merged or entry["job"] != expected.get(key):
                 raise ValueError(f"Duplicate or unexpected job in {path}: {key}")
@@ -58,8 +72,9 @@ def merge(paths, output):
             if entry.get("job") != expected.get(key):
                 raise ValueError(f"Unexpected failed job in {path}: {key}")
             failures[key] = entry
+    archive_legacy_modern_jobs(merged, archive)
     store = ResultStore(output)
-    store.data.update(plan=list(expected.values()), jobs=merged,
+    store.data.update(plan=list(expected.values()), jobs=merged, superseded_jobs=archive,
                       blocked={key: value for key, value in blocked.items() if key not in merged},
                       failures={key: value for key, value in failures.items() if key not in merged},
                       completed_jobs=len(merged), summary=summarize(merged),
@@ -69,7 +84,8 @@ def merge(paths, output):
 
 
 def run(options, output):
-    from Utils import get_device, release_memory, set_global_seed
+    import torch
+    from Utils import InsufficientGpuMemory, release_memory, set_global_seed
     from review_studies import InputsMissing, run_job
 
     jobs = make_plan(options.shard)
@@ -80,7 +96,12 @@ def run(options, output):
     blocked = store.data.setdefault("blocked", {})
     failures = store.data.setdefault("failures", {})
     completed = store.data["jobs"]
-    device = get_device(show_device_info=True)
+    archived = archive_legacy_modern_jobs(completed, store.data.setdefault("superseded_jobs", {}))
+    if archived:
+        print(f"Archived {archived} older Meta CLIP 2 result(s); rerunning with QuickGELU")
+        store.data["completed_jobs"] = len(completed)
+        store.data["summary"] = summarize(completed)
+        store.save()
     try:
         for index, job in enumerate(jobs, 1):
             key = job_key(job)
@@ -92,11 +113,15 @@ def run(options, output):
             store.save()
             try:
                 set_global_seed(job["seed"])
-                result = run_job(job, output.parent / "work", device, options.inputs)
+                result = run_job(job, output.parent / "work", options.inputs)
             except InputsMissing as error:
                 blocked[key] = {"job": job, "reason": str(error)}
                 failures.pop(key, None)
                 print(f"Waiting for inputs: {error}", flush=True)
+            except (InsufficientGpuMemory, torch.OutOfMemoryError) as error:
+                failures[key] = {"job": job, "error": f"{type(error).__name__}: {error}"}
+                blocked.pop(key, None)
+                print(f"Deferred for GPU memory: {error}", flush=True)
             except Exception as error:
                 failures[key] = {"job": job, "error": f"{type(error).__name__}: {error}"}
                 blocked.pop(key, None)

@@ -88,12 +88,12 @@ def persist_validated_model_cache():
     return copied
 
 
-def create_model_and_transforms_cached(model_name, pretrained):
+def create_model_and_transforms_cached(model_name, pretrained, **model_kwargs):
     """Load OpenCLIP locally and retain its validated cache for later sessions."""
     import open_clip
     restore_persistent_model_cache()
     result = open_clip.create_model_and_transforms(
-        model_name, pretrained=pretrained)
+        model_name, pretrained=pretrained, **model_kwargs)
     # Reaching this point proves that OpenCLIP/safetensors successfully loaded
     # the checkpoint. Only validated cache files are copied to durable storage.
     persist_validated_model_cache()
@@ -126,80 +126,96 @@ def amp_context(device: torch.device, enabled=True):
     return nullcontext()
 
 
-def _least_busy_cuda_index(gpu_count):
-    """Match NVIDIA telemetry to visible CUDA devices, then rank by load."""
+class InsufficientGpuMemory(RuntimeError):
+    """The visible CUDA devices are too full to start an experiment."""
+
+
+def _gpu_load_by_uuid():
     try:
         telemetry = subprocess.run(
-            ["nvidia-smi", "--query-gpu=uuid,utilization.gpu,memory.used,memory.total",
+            ["nvidia-smi", "--query-gpu=uuid,utilization.gpu,memory.free,memory.total",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, check=True, timeout=5,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        telemetry = ""
+        return {}
 
-    by_uuid = {}
+    readings = {}
     for row in csv.reader(telemetry.splitlines(), skipinitialspace=True):
         if len(row) != 4:
             continue
-        uuid, utilization, used, total = (field.strip() for field in row)
+        uuid, utilization, free, total = (field.strip() for field in row)
         try:
-            load = int(utilization)
-            used, total = int(used), int(total)
+            free, total = int(free), int(total)
         except ValueError:
             continue
-        if 0 <= load <= 100 and 0 <= used <= total and total > 0:
-            by_uuid[uuid.lower().removeprefix("gpu-")] = load, used, total
+        if 0 <= free <= total and total > 0:
+            utilization = int(utilization) if utilization.isdecimal() else None
+            readings[uuid.lower().removeprefix("gpu-")] = utilization, free, total
+    return readings
 
-    ranked = []
-    for index in range(gpu_count):
+
+def _least_busy_cuda_index(indices, min_free_mib):
+    readings = _gpu_load_by_uuid()
+    free_by_index = {}
+    eligible = []
+    for index in indices:
         properties = torch.cuda.get_device_properties(index)
         uuid = str(getattr(properties, "uuid", "")).lower().removeprefix("gpu-")
-        if uuid in by_uuid:
-            load, used, total = by_uuid[uuid]
-            memory_percent = 100 * used / total
-            ranked.append((max(load, memory_percent), load, memory_percent,
-                           used - total, index, used, total, properties.name))
+        if uuid in readings:
+            load, free, total = readings[uuid]
+        else:
+            free_bytes, total_bytes = torch.cuda.mem_get_info(index)
+            free, total = free_bytes // (1024**2), total_bytes // (1024**2)
+            load = None
+        free_by_index[index] = free
+        if free >= min_free_mib:
+            eligible.append((index, properties.name, load, free, total))
 
-    if len(ranked) == gpu_count:
-        _, load, _, _, index, used, total, name = min(ranked)
-        print(f"GPU selection: cuda:{index} ({name}), {load}% GPU utilization, "
-              f"{used}/{total} MiB VRAM used", flush=True)
-        return index
+    if not eligible:
+        available = ", ".join(f"cuda:{idx}={free:,} MiB free"
+                              for idx, free in free_by_index.items())
+        raise InsufficientGpuMemory(f"Needs at least {min_free_mib:,} MiB free; {available}")
 
-    # CUDA reports free memory for the visible devices even if nvidia-smi
-    # cannot report comparable utilization, for example under some MIG setups.
-    free_memory = [(torch.cuda.mem_get_info(index)[0], -index)
-                   for index in range(gpu_count)]
-    free_bytes, negative_index = max(free_memory)
-    index = -negative_index
-    print(f"GPU selection: cuda:{index} has the most free VRAM "
-          f"({free_bytes // (1024**2)} MiB); complete utilization data unavailable",
-          flush=True)
+    if all(gpu[2] is not None for gpu in eligible):
+        def rank(gpu):
+            index, _, utilization, free, total = gpu
+            memory_load = 100 * (total - free) / total
+            return max(utilization, memory_load), utilization, -free, index
+        selected = min(eligible, key=rank)
+    else:
+        selected = min(eligible, key=lambda gpu: (-gpu[3], gpu[0]))
+
+    index, name, load, free, total = selected
+    compute = f"{load}% GPU utilization" if load is not None else "GPU utilization unavailable"
+    print(f"GPU selection: cuda:{index} ({name}), {compute}, "
+          f"{free:,}/{total:,} MiB free; job requires {min_free_mib:,} MiB", flush=True)
     return index
 
 
-def get_device(show_device_info=False) -> torch.device:
+def get_device(show_device_info=False, *, min_free_mib=0) -> torch.device:
     if torch.cuda.is_available():
         gpu_count = torch.cuda.device_count()
         configured = os.environ.get("CUDA_DEVICE_INDEX")
-        gpu_index = int(configured) if configured else _least_busy_cuda_index(gpu_count)
-        if not 0 <= gpu_index < gpu_count:
-            raise ValueError(
-                f"CUDA_DEVICE_INDEX={gpu_index} is invalid; detected {gpu_count} GPU(s)"
-            )
-        device = torch.device(f"cuda:{gpu_index}")
+        indices = range(gpu_count)
+        if configured:
+            index = int(configured)
+            if index not in indices:
+                raise ValueError(
+                    f"CUDA_DEVICE_INDEX={index} is invalid; detected {gpu_count} GPU(s)"
+                )
+            indices = (index,)
+        index = _least_busy_cuda_index(indices, min_free_mib)
+        device = torch.device(f"cuda:{index}")
         torch.cuda.set_device(device)
     else:
         device = torch.device("cpu")
 
     print(f"🧠 Using device: {device}")
-
     if show_device_info:
         print(f"🧠 Available CPU cores: {os.cpu_count()}")
-
         num_gpus = torch.cuda.device_count()
         print(f"🖥️ Number of GPUs available: {num_gpus}")
-
         for i in range(num_gpus):
             print(f"GPU {i}: {torch.cuda.get_device_name(i)}")
 

@@ -29,12 +29,15 @@ On CIC:
 Run the same tmux command after a stopped session has exited. On a single
 machine, run the entire plan with bash run_server.sh all. To inspect a shard,
 run .venv/bin/python revision_runner.py --plan --shard tsai or substitute
-cic. At startup the runner compares the visible GPUs using NVIDIA's reported
-compute utilization and fraction of VRAM in use. It chooses the device with
-the lowest of their combined loads (the larger of those two percentages).
-If utilization is unavailable, it chooses the device with the most free
-VRAM. The selected CUDA index is logged and stays fixed for that process.
-Set CUDA_DEVICE_INDEX only if you need to pin a specific visible device.
+cic. Before an unfinished job, the runner compares visible GPUs with enough
+free VRAM. It requires 24 GiB for Meta CLIP 2 and 8 GiB for the other jobs.
+Among eligible devices it chooses the lowest of the combined compute and
+VRAM load (the larger of those two percentages). If utilization is unavailable,
+it chooses the eligible device with the most free VRAM. Set CUDA_DEVICE_INDEX
+only to restrict the runner to one visible device. If no device has enough
+free VRAM, the runner defers the job, continues through the shard, and retries
+it on the next launch.
+
 Completed jobs, fitted MLPs, extracted
 features, and image batches are reused on resume. Both machines can continue
 after SSH disconnects. Run tmux attach -t vlm-review to watch. Detach with
@@ -85,6 +88,10 @@ reference banks use only the selected clean training subset. MSP chooses score
 direction and threshold on validation. Feature squeezing chooses a validation
 threshold on the maximum L1 probability change after 5-bit quantization and
 2x2 median smoothing.
+
+Meta CLIP 2 uses the QuickGELU activation expected by its pretrained weights.
+Older Meta CLIP 2 results are retained under superseded_jobs. The corrected
+runs use separate caches and are the ones included in the summaries.
 
 The quickgelu comparison uses OpenAI weights because the submitted paper did
 not identify a checkpoint. Its fresh classifier-only measurements use matched

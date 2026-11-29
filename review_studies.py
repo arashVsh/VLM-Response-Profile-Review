@@ -18,7 +18,8 @@ from geometry_baselines import (
 from review_core import (
     ALL_FEATURES, FEATURE_GROUPS, Study, calibrate, measure, scored_metrics,
 )
-from Utils import amp_context, denormalize_clip, load_dataset_deterministic, normalize_clip
+from review_plan import MODERN
+from Utils import amp_context, denormalize_clip, get_device, load_dataset_deterministic, normalize_clip
 
 
 def feature_ablation(study):
@@ -361,12 +362,15 @@ def required_inputs(kind, job, inputs):
     return []
 
 
-def run_job(job, output, device, inputs):
+def run_job(job, output, inputs):
     kind = job["kind"]
     paths = required_inputs(kind, job, inputs)
     missing = [path for path in paths if not path.is_file() or not path.with_suffix(".json").is_file()]
     if missing:
         raise InputsMissing(f"{len(missing)} missing replay pair(s), starting at {missing[0]}")
+    # The large text-embedding table makes this checkpoint much heavier.
+    min_free_mib = (24 if job["model"] == MODERN else 8) * 1024
+    device = get_device(min_free_mib=min_free_mib)
     study = Study(job, output, device)
     if kind in ("vqa", "vqa_replay"):
         from review_vqa import vqa
@@ -394,4 +398,4 @@ def run_job(job, output, device, inputs):
     (study.root / "split.json").write_text(json.dumps(study.manifest, indent=2), encoding="utf-8")
     return {"metrics": rows, "split_sizes": {key: len(loader.dataset)
                                              for key, loader in study.clean.items()},
-            "pretrained": study.pretrained}
+            "pretrained": study.pretrained, "model_revision": study.model_revision}
