@@ -35,8 +35,11 @@ Among eligible devices it chooses the lowest of the combined compute and
 VRAM load (the larger of those two percentages). If utilization is unavailable,
 it chooses the eligible device with the most free VRAM. Set CUDA_DEVICE_INDEX
 only to restrict the runner to one visible device. If no device has enough
-free VRAM, the runner defers the job, continues through the shard, and retries
-it on the next launch.
+free VRAM, the runner defers the job and continues through the shard. The
+server launcher keeps the tmux run open and retries only the deferred jobs
+every 60 seconds. Stop with Ctrl+C to save progress and exit. The results file
+tracks these jobs under deferred and shows waiting_for_gpu when the queue is
+paused for memory.
 
 Completed jobs, fitted MLPs, extracted
 features, and image batches are reused on resume. Both machines can continue
@@ -56,6 +59,8 @@ to local persistent storage if desired. Image batch caches can occupy
 hundreds of GB. A CLI exit code of 2 means runnable jobs finished and some replay
 jobs still need inputs. Exit code 3 means some jobs failed. The runner records
 those errors, attempts the other jobs, and retries failures on restart.
+Exit code 4 means jobs were deferred for VRAM when the Python runner ran
+without the --wait-for-gpu flag.
 
 ## Experiment order
 

@@ -5,9 +5,12 @@ import os
 import traceback
 from pathlib import Path
 from statistics import mean, stdev
+from time import sleep
 
 from result_store import ResultStore
 from review_plan import MODERN, MODERN_REVISION, SEEDS, make_plan, job_key
+
+GPU_POLL_SECONDS = 60
 
 
 def numeric_leaves(value, prefix=()):
@@ -51,11 +54,21 @@ def archive_legacy_modern_jobs(jobs, archive):
     return len(outdated)
 
 
+def reclassify_memory_deferrals(failures, deferred):
+    for key, entry in list(failures.items()):
+        prefix = "InsufficientGpuMemory: "
+        message = entry.get("error", "")
+        if message.startswith(prefix):
+            deferred[key] = {"job": entry["job"], "reason": message.removeprefix(prefix)}
+            del failures[key]
+
+
 def merge(paths, output):
     expected = {job_key(job): job for job in make_plan()}
     merged = {}
     blocked = {}
     failures = {}
+    deferred = {}
     archive = {}
     for path in paths:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -64,19 +77,19 @@ def merge(paths, output):
             if key in merged or entry["job"] != expected.get(key):
                 raise ValueError(f"Duplicate or unexpected job in {path}: {key}")
             merged[key] = entry
-        for key, entry in data.get("blocked", {}).items():
-            if entry.get("job") != expected.get(key):
-                raise ValueError(f"Unexpected blocked job in {path}: {key}")
-            blocked[key] = entry
-        for key, entry in data.get("failures", {}).items():
-            if entry.get("job") != expected.get(key):
-                raise ValueError(f"Unexpected failed job in {path}: {key}")
-            failures[key] = entry
+        for state, records in (("blocked", blocked), ("failures", failures),
+                               ("deferred", deferred)):
+            for key, entry in data.get(state, {}).items():
+                if entry.get("job") != expected.get(key):
+                    raise ValueError(f"Unexpected {state} job in {path}: {key}")
+                records[key] = entry
+    reclassify_memory_deferrals(failures, deferred)
     archive_legacy_modern_jobs(merged, archive)
     store = ResultStore(output)
     store.data.update(plan=list(expected.values()), jobs=merged, superseded_jobs=archive,
                       blocked={key: value for key, value in blocked.items() if key not in merged},
                       failures={key: value for key, value in failures.items() if key not in merged},
+                      deferred={key: value for key, value in deferred.items() if key not in merged},
                       completed_jobs=len(merged), summary=summarize(merged),
                       status="complete" if len(merged) == len(expected) else "partial")
     store.save()
@@ -84,7 +97,6 @@ def merge(paths, output):
 
 
 def run(options, output):
-    import torch
     from Utils import InsufficientGpuMemory, release_memory, set_global_seed
     from review_studies import InputsMissing, run_job
 
@@ -95,6 +107,8 @@ def run(options, output):
     store.data.update(plan=jobs, status="running")
     blocked = store.data.setdefault("blocked", {})
     failures = store.data.setdefault("failures", {})
+    deferred = store.data.setdefault("deferred", {})
+    reclassify_memory_deferrals(failures, deferred)
     completed = store.data["jobs"]
     archived = archive_legacy_modern_jobs(completed, store.data.setdefault("superseded_jobs", {}))
     if archived:
@@ -102,37 +116,54 @@ def run(options, output):
         store.data["completed_jobs"] = len(completed)
         store.data["summary"] = summarize(completed)
         store.save()
+    pending = []
+    for index, job in enumerate(jobs, 1):
+        key = job_key(job)
+        if key in completed:
+            print(f"[{index}/{len(jobs)}] Already complete: {key}")
+        else:
+            pending.append((index, job))
     try:
-        for index, job in enumerate(jobs, 1):
-            key = job_key(job)
-            if key in completed:
-                print(f"[{index}/{len(jobs)}] Already complete: {key}")
-                continue
-            print(f"[{index}/{len(jobs)}] {key}", flush=True)
-            store.data["current_job"] = job
-            store.save()
-            try:
-                set_global_seed(job["seed"])
-                result = run_job(job, output.parent / "work", options.inputs)
-            except InputsMissing as error:
-                blocked[key] = {"job": job, "reason": str(error)}
-                failures.pop(key, None)
-                print(f"Waiting for inputs: {error}", flush=True)
-            except (InsufficientGpuMemory, torch.OutOfMemoryError) as error:
-                failures[key] = {"job": job, "error": f"{type(error).__name__}: {error}"}
-                blocked.pop(key, None)
-                print(f"Deferred for GPU memory: {error}", flush=True)
-            except Exception as error:
-                failures[key] = {"job": job, "error": f"{type(error).__name__}: {error}"}
-                blocked.pop(key, None)
-                traceback.print_exc()
-            else:
-                completed[key] = {"job": job, "result": result}
+        while pending:
+            store.data["status"] = "running"
+            retry = []
+            for index, job in pending:
+                key = job_key(job)
+                print(f"[{index}/{len(jobs)}] {key}", flush=True)
+                store.data["current_job"] = job
+                store.save()
+                try:
+                    set_global_seed(job["seed"])
+                    result = run_job(job, output.parent / "work", options.inputs)
+                except InputsMissing as error:
+                    records, payload = blocked, {"reason": str(error)}
+                    print(f"Waiting for inputs: {error}", flush=True)
+                except InsufficientGpuMemory as error:
+                    records, payload = deferred, {"reason": str(error)}
+                    retry.append((index, job))
+                    print(f"Deferred for GPU memory: {error}", flush=True)
+                except Exception as error:
+                    records = failures
+                    payload = {"error": f"{type(error).__name__}: {error}"}
+                    traceback.print_exc()
+                else:
+                    records, payload = completed, {"result": result}
+                records[key] = {"job": job, **payload}
+                for inactive in (blocked, failures, deferred):
+                    if inactive is not records:
+                        inactive.pop(key, None)
                 store.data["completed_jobs"] = len(completed)
-                blocked.pop(key, None)
-                failures.pop(key, None)
+                store.save()
+                release_memory()
+            if not (options.wait_for_gpu and retry):
+                break
+            store.data.update(status="waiting_for_gpu", summary=summarize(completed))
+            store.data.pop("current_job", None)
             store.save()
-            release_memory()
+            print(f"{len(retry)} jobs waiting for GPU memory. "
+                  f"Rechecking in {GPU_POLL_SECONDS} seconds.", flush=True)
+            sleep(GPU_POLL_SECONDS)
+            pending = retry
     except KeyboardInterrupt:
         store.data["status"] = "interrupted"
         raise
@@ -140,7 +171,7 @@ def run(options, output):
         store.data["status"] = "failed"
         raise
     else:
-        store.data["status"] = "partial" if blocked or failures else "complete"
+        store.data["status"] = "partial" if blocked or failures or deferred else "complete"
         store.data.pop("current_job", None)
     finally:
         store.data["completed_jobs"] = len(completed)
@@ -149,6 +180,9 @@ def run(options, output):
     if failures:
         print(f"{len(failures)} jobs failed and can be retried. See the log for errors.", flush=True)
         return 3
+    if deferred:
+        print(f"{len(deferred)} jobs are waiting for GPU memory. Resume to retry.", flush=True)
+        return 4
     if blocked:
         print(f"Finished available jobs. {len(blocked)} jobs need external inputs.", flush=True)
         return 2
@@ -159,6 +193,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shard", choices=("all", "tsai", "cic"), default="all")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--wait-for-gpu", action="store_true",
+                        help="Keep retrying jobs deferred for insufficient free VRAM")
     parser.add_argument("--inputs", type=Path,
                         default=Path(os.environ.get("REVIEW_INPUT_DIR", "benchmark_inputs")))
     actions = parser.add_mutually_exclusive_group()

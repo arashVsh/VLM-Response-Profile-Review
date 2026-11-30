@@ -12,5 +12,5 @@ export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
 export TORCH_HOME="${TORCH_HOME:-$HOME/.cache/torch}"
 export MPLBACKEND=Agg
 mkdir -p "outputs/$shard"
-flock -n "outputs/$shard/run.lock" .venv/bin/python -u revision_runner.py --shard "$shard" \
+flock -n "outputs/$shard/run.lock" .venv/bin/python -u revision_runner.py --shard "$shard" --wait-for-gpu \
     2>&1 | tee -a "outputs/$shard/reproduction.log"
